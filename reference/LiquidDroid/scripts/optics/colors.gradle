@@ -1,0 +1,305 @@
+// SPDX-License-Identifier: Apache-2.0
+// Included-build color picker overlay. Use -I scripts/optics/colors.gradle with the pinned sources.
+import java.security.MessageDigest
+import javax.inject.Inject
+import kotlin.jvm.functions.Function1
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.FileSystemOperations
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.CacheableTask
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputDirectory
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
+
+@CacheableTask
+abstract class PrepareLiquidDroidColors extends DefaultTask {
+    @Input abstract Property<Boolean> getBaselineCapture()
+    @InputDirectory @PathSensitive(PathSensitivity.RELATIVE)
+    abstract DirectoryProperty getOriginal()
+
+    @OutputDirectory abstract DirectoryProperty getGenerated()
+    @Inject abstract FileSystemOperations getFilesService()
+
+    private static final String TARGET = 'io/github/neoruaa/glasmio/ui/IosColorPicker.kt'
+    private static final String ORIGINAL_SHA256 = 'cd96d2636a95ef14363bdce67697c684bfa17c6dd74a5924167a2161f36a134b'
+
+    private static String replaceOnce(String source, String before, String after) {
+        if (source.count(before) != 1) {
+            throw new GradleException("Color picker overlay expected one occurrence of " + before.take(80))
+        }
+        return source.replace(before, after)
+    }
+
+    private static String patch(String source) {
+        // Retain the source package, attribution, comments, close button and accessibility labels.
+        source = replaceOnce(source, 'package io.github.neoruaa.glasmio.ui',
+            '''// Modified by LiquidDroid for the opacity track, quick palette and selection feedback.
+package io.github.neoruaa.glasmio.ui
+
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback''')
+
+        // Compare swatch order across color spaces, keeping canonical sRGB components.
+        // Favorites still take precedence. Leave the original 12 x 10 hue grid untouched.
+        source = replaceOnce(source,
+            '0xFF34C759, 0xFFFFCC00, 0xFFFF8D28, 0xFFFF383C, 0xFFCB30E0, 0xFF0088FF, 0xFF6155F5, 0xFFFF2D55, 0xFFAC7F5E',
+            '0xFF000000, 0xFF007AFF, 0xFF34C759, 0xFFFFCC00, 0xFFFF3B30, 0xFFFF8D28, 0xFFCB30E0, 0xFF6155F5, 0xFFFF2D55')
+        // Keep RGB sliders and the actual alpha value unchanged. The existing gradient
+        // draws over two nearby neutrals instead of alternating black and white.
+        source = replaceOnce(source, 'val cellSize = Size(cell, cell)',
+            '''val cellSize = Size(cell, cell)
+                    val checkA = if (isDark) Color(0xFF39393D) else Color(0xFFD9D9DB)
+                    val checkB = if (isDark) Color(0xFF4B4B50) else Color(0xFFEBEBED)''')
+        source = replaceOnce(source,
+            'if ((row + column) % 2 == 0) Color.White else Color.Black,',
+            'if ((row + column) % 2 == 0) checkA else checkB,')
+
+        // LocalHapticFeedback is the host's enabled/disabled and strength-aware delegate.
+        // Only explicit toolbar toggles tick here. Sampling a pixel and moving an opacity
+        // slider already run through the public color-change handler.
+        source = replaceOnce(source, '    var mode by remember { mutableIntStateOf(0) }',
+            '''    val feedback by rememberUpdatedState(LocalHapticFeedback.current)
+    var mode by remember { mutableIntStateOf(0) }
+    fun toggleSampler() {
+        sampling = !sampling
+        feedback.performHapticFeedback(if (sampling) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff)
+    }''')
+        source = replaceOnce(source,
+            'GlasmioSheetToolbarButton(onClick = { sampling = !sampling })',
+            'GlasmioSheetToolbarButton(onClick = ::toggleSampler)')
+        source = replaceOnce(source,
+            '''                    sampling = false
+                    mode = it''',
+            '''                    val changed = mode != it || sampling
+                    sampling = false
+                    mode = it
+                    if (changed) feedback.performHapticFeedback(HapticFeedbackType.SegmentTick)''')
+        source = replaceOnce(source, 'onReselect = { sampling = false },',
+            'onReselect = { if (sampling) toggleSampler() },')
+        source = replaceOnce(source,
+            '''                                            favorites = (listOf(previewColor.toArgb()) + favorites.toList())
+                                                .distinct().take(9).toIntArray()''',
+            '''                                            val saved = previewColor.toArgb()
+                                            if (favorites.firstOrNull() != saved) {
+                                                favorites = (listOf(saved) + favorites.toList()).distinct().take(9).toIntArray()
+                                                feedback.performHapticFeedback(HapticFeedbackType.Confirm)
+                                            }''')
+        return source
+    }
+
+    private static String checked(File root, String name, String digest) {
+        byte[] bytes = new File(root, new File(TARGET).parent + '/' + name).bytes
+        if (MessageDigest.getInstance('SHA-256').digest(bytes).encodeHex().toString() != digest) {
+            throw new GradleException("Unexpected source for " + name)
+        }
+        return new String(bytes, 'UTF-8')
+    }
+
+    private static String controls(File root, boolean baseline) {
+        String src = checked(root, 'GlassControls.kt',
+            'db019c6a4dafce286b8bf796a1bc56a535346fc689555f70e846ede2a5fc3a8f')
+        src = replaceOnce(src, '''    val appearance = LocalGlassAppearance.current
+    val rowContentAlpha = LocalOptionRowContentAlpha.current''',
+            '''    val requestedAppearance = LocalGlassAppearance.current
+    val rowContentAlpha = LocalOptionRowContentAlpha.current''')
+        String anchor = '    val isLifted by remember(animation) { derivedStateOf { animation.pressProgress > 0.0001f } }'
+        src = replaceOnce(src, anchor, anchor + '''
+    // LiquidDroid modification. Refraction can change at pointer-up while the spring is
+    // still lifting the knob. Swap its optical layer only after this gesture settles.
+    var restingLens by remember { mutableStateOf(requestedAppearance.liquidGlassEnabled) }
+    val appearance = if (isLifted && restingLens != requestedAppearance.liquidGlassEnabled) {
+        requestedAppearance.copy(liquidGlassEnabled = restingLens)
+    } else requestedAppearance
+    if (!isLifted) {
+        // Do not subscribe idle switches to the value they write after a theme change.
+        androidx.compose.runtime.SideEffect { restingLens = requestedAppearance.liquidGlassEnabled }
+    }''')
+        if (baseline) return src
+        // The resting switch already uses a solid thumb. Release its parent capture too.
+        return replaceOnce(src, '''    val lensSource = rememberControlLensSource(backdrop, active = appearance.usesRefraction)
+    val trackBackdrop = rememberLayerBackdrop()''',
+            '''    val lensSource = rememberControlLensSource(backdrop, active = appearance.usesRefraction && isLifted)
+    val trackBackdrop = rememberLayerBackdrop()''')
+    }
+
+    // Backport the capture lifetime from Glasmio 9017164 to the pinned slider.
+    // Keep this version's thumb shader, positions, accessibility, gesture and settling code.
+    private static String slider(File root) {
+        String src = checked(root, 'GlasmioSlider.kt',
+            '29045e03aa3c44322671fe48c22a22543cec727a41b1b4ab24fee958efc6c9b6')
+        int start = src.indexOf('            val scope = rememberCoroutineScope()')
+        int end = src.indexOf('            Box(\n', start)
+        if (start < 0 || end < start) throw new GradleException('Review slider animation lifetime')
+        String animation = src.substring(start, end)
+        String lift = '                val isLifted by remember(animation) { derivedStateOf { animation.pressProgress > 0f } }'
+        src = replaceOnce(src, animation, '')
+        src = replaceOnce(src, lift + '\n', '')
+        src = replaceOnce(src, '    val symbolScope = rememberCoroutineScope()',
+            '''    // Modified by LiquidDroid. Only a lifted lens needs live samples from the track,
+    // the endpoint symbols and the enclosing surface. Keep the animation through release.
+''' + animation.readLines().collect { it.substring(8) }.join('\n') + '\n' +
+            lift.substring(12) + '\n    val captureBackdrop = captureSymbols && isLifted')
+        src = replaceOnce(src, 'symbolScope.launch', 'scope.launch')
+        for (String side in ['minimum', 'maximum']) {
+            String symbol = "SliderSymbol(${side}Clock, ${side}Backdrop"
+            src = replaceOnce(src, symbol, symbol + '.takeIf { captureBackdrop }')
+        }
+        src = replaceOnce(src, 'active = appearance.usesRefraction && !isThumbless', 'active = captureBackdrop')
+        src = replaceOnce(src, 'if (appearance.usesRefraction && !isThumbless) {', 'if (captureBackdrop) {')
+        src = replaceOnce(src, 'val thumbGlassModifier = remember(thumbBackdrop,',
+            '''val activeBackdrop = if (captureBackdrop) thumbBackdrop else emptyBackdrop()
+                val thumbGlassModifier = remember(activeBackdrop,''')
+        return replaceOnce(src, 'backdrop = if (appearance.usesRefraction) thumbBackdrop else emptyBackdrop(),',
+            'backdrop = activeBackdrop,')
+    }
+
+    private static String choiceMenu(File root) {
+        String src = checked(root, 'IosMenus.kt',
+            'c71bbb35ff4ec380e9d65ab6c5e0ebfd67839a53c46b806e9aca2da8c9b7c507')
+        src = replaceOnce(src, '    val trailingIconInset = LocalOptionTrailingIconInset.current',
+            '''    // Modified by LiquidDroid. Signal a successful open. The choice owns its own tick.
+    val openFeedback = androidx.compose.ui.platform.LocalHapticFeedback.current
+    val trailingIconInset = LocalOptionTrailingIconInset.current''')
+        return replaceOnce(src, 'onExpandedChange = { if (enabled || !it) expanded = it },',
+            '''onExpandedChange = { next ->
+            if ((enabled || !next) && expanded != next) {
+                expanded = next
+                if (next) openFeedback.performHapticFeedback(
+                    androidx.compose.ui.hapticfeedback.HapticFeedbackType.VirtualKey,
+                )
+            }
+        },''')
+    }
+
+    private static String wheels(File root) {
+        String src = checked(root, 'GlasmioPickerView.kt',
+            '56da17ebaaa148025f9cc1b41b9b0a410262dfe9a3d503973661e5ce181de0b5')
+        src = replaceOnce(src, 'val radius = projectedRowCount / 3f',
+            '''// LiquidDroid modification. Preserve the snap axis and tighten outer row spacing.
+                        val radius = projectedRowCount / 3.22f''')
+        return replaceOnce(src, 'val emphasis = 1f - 0.553f *',
+            'val emphasis = 1f - 0.646f *')
+    }
+
+    private static String navigation(File root, boolean sidebar) {
+        String src = sidebar
+            ? checked(root, 'GlasmioTabBar.kt', 'a9e4fa46aea2da07415d419f3a417ae772dd980135c6abca9a3b6604fecc1dc2')
+            : checked(root, 'GlassBottomBar.kt', '47ab9c2edf08a114989eaaaee1aa07c77157bd2325eee0970ac7ba5cf2b62e64')
+        String selected = sidebar ? 'selectedIndex >= 0' : 'hasSelection'
+        String dark = sidebar ? 'colors.isDark' : '!isLight'
+        String enabled = selected + ' && appearance.usesRefraction && isRuntimeShaderSupported()'
+        src = replaceOnce(src, """        if ($enabled) {
+            NavigationIndicatorLensWarmup(isDark = $dark)
+        }""", """        // Modified by LiquidDroid. Keep completed shader warmup across optics toggles.
+        NavigationIndicatorLensWarmup(isDark = $dark, enabled = $enabled)""")
+        if (sidebar) return src
+        // The vector icon path uses a fixed 28 dp box. A missing optional glyph
+        // typeface does not imply long labels or wider artwork.
+        src = replaceOnce(src, 'if (items.size !in 4..5 || symbolTypeface == null) return@remember false',
+            '''// Modified by LiquidDroid. Measure vector tabs as well as font-backed tabs.
+        if (items.size !in 4..5) return@remember false''')
+        src = replaceOnce(src,
+            'val symbolPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {',
+            'val symbolPaint = if (symbolTypeface == null) null else android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {')
+        src = replaceOnce(src, 'maxOf(titleWidth, symbolPaint.measureText(glyph)) <= maximumIntrinsicWidth',
+            '''val iconWidth = symbolPaint?.measureText(glyph) ?: with(density) { CompactBottomControlIconSize.toPx() }
+            maxOf(titleWidth, iconWidth) <= maximumIntrinsicWidth''')
+        return replaceOnce(src, '''internal fun NavigationIndicatorLensWarmup(isDark: Boolean) {
+    var warmed by remember { mutableStateOf(false) }
+    if (warmed) return
+    LaunchedEffect(Unit)''', '''internal fun NavigationIndicatorLensWarmup(isDark: Boolean, enabled: Boolean) {
+    var warmed by remember(isDark) { mutableStateOf(false) }
+    if (!enabled || warmed) return
+    LaunchedEffect(isDark)''')
+    }
+
+    private static String navigationTravel(File root) {
+        String src = checked(root, 'NavigationTabMotion.kt',
+            '9417996d5f32be699d8a5c0f3c2173eb28f5b8660f077c4af783ff9714336317')
+        return replaceOnce(src, 'advance((now - previousFrame) / 1_000_000_000f / scale)',
+            '''// Modified by LiquidDroid. A slow page draw must not consume most
+                    // of a long tab transfer in a single frame. Retain the oscillator
+                    // and its velocity on reversal. Leave direct tracking, segments,
+                    // adjacent taps and accessibility duration scaling alone.
+                    val elapsed = (now - previousFrame) / 1_000_000_000f
+                    val crossing = !tracking && !isTopBar && sharedPositionAnimation == null &&
+                        abs(targetCenter - center.value) > width.value * .85f
+                    val step = if (crossing) elapsed.coerceAtMost(1f / 60f) else elapsed
+                    advance(step / scale)''')
+    }
+
+    @TaskAction void generate() {
+        File root = original.get().asFile
+        File output = generated.get().asFile
+        String tokens = 'io/github/neoruaa/glasmio/core/GlassTokens.kt'
+        if (new File(root, tokens).isFile()) {
+            byte[] originalTokens = new File(root, tokens).bytes
+            if (MessageDigest.getInstance('SHA-256').digest(originalTokens).encodeHex().toString() !=
+                    '35c26e9da6e18ff1e8d466b694751a68667cf01ef04148542d4ae2f11eacfaa3') {
+                throw new GradleException("Unexpected glass appearance source. Review the new dependency pin.")
+            }
+            filesService.sync { spec -> spec.from(root); spec.into(output) }
+            String tracked = replaceOnce(new String(originalTokens, 'UTF-8'),
+                'val LocalGlassAppearance = staticCompositionLocalOf',
+                '''// Modified by LiquidDroid. Invalidate appearance readers only, including retained pages.
+val LocalGlassAppearance = compositionLocalOf''')
+            new File(output, tokens).setText(tracked, 'UTF-8')
+            return
+        }
+        byte[] bytes = new File(root, TARGET).bytes
+        String actual = MessageDigest.getInstance('SHA-256').digest(bytes).encodeHex().toString()
+        if (actual != ORIGINAL_SHA256) {
+            throw new GradleException("Unexpected IosColorPicker.kt SHA-256 " + actual)
+        }
+        String result = patch(new String(bytes, 'UTF-8'))
+        filesService.sync { spec ->
+            spec.from(root)
+            spec.into(output)
+        }
+        new File(output, TARGET).setText(result, 'UTF-8')
+        File dir = new File(output, TARGET).parentFile
+        new File(dir, 'GlassControls.kt').setText(controls(root, baselineCapture.get()), 'UTF-8')
+        if (!baselineCapture.get()) new File(dir, 'GlasmioSlider.kt').setText(slider(root), 'UTF-8')
+        new File(dir, 'IosMenus.kt').setText(choiceMenu(root), 'UTF-8')
+        new File(dir, 'GlasmioPickerView.kt').setText(wheels(root), 'UTF-8')
+        new File(dir, 'GlassBottomBar.kt').setText(navigation(root, false), 'UTF-8')
+        new File(dir, 'NavigationTabMotion.kt').setText(navigationTravel(root), 'UTF-8')
+        new File(dir, 'GlasmioTabBar.kt').setText(navigation(root, true), 'UTF-8')
+    }
+}
+
+allprojects { p ->
+    if (p.rootProject.name != 'Glasmio' || !(p.path in [':glasmio-ui', ':glasmio-core'])) return
+    File dependency = p.rootDir.canonicalFile
+    File root = dependency.parentFile.parentFile
+    if (new File(root, 'dependencies/compose').canonicalFile != dependency) return
+
+    p.pluginManager.withPlugin('com.android.library') {
+        def components = p.extensions.getByName('androidComponents')
+        components.finalizeDsl({ android ->
+            // This pin keeps both modules under main/java. Fail rather than hide sources
+            // if a future revision adds a parallel Kotlin tree.
+            if (new File(p.projectDir, 'src/main/kotlin').exists()) {
+                throw new GradleException('Review color picker overlay for new main/kotlin sources')
+            }
+            def main = android.sourceSets.getByName('main')
+            main.java.directories.clear()
+            main.kotlin.directories.clear()
+        } as Action)
+        components.onVariants(components.selector().all(), { variant ->
+            String name = 'prepareLiquidDroidColors' + variant.name.capitalize()
+            // Only the debug comparison build may restore v0.4.0's always-on capture.
+            boolean baseline = p.path == ':glasmio-ui' && variant.name == 'debug' &&
+                p.providers.gradleProperty('liquidBaselineCapture').orNull == 'true'
+            def generator = p.tasks.register(name, PrepareLiquidDroidColors) { task ->
+                task.baselineCapture.set(baseline)
+                task.original.set(p.layout.projectDirectory.dir('src/main/java'))
+            }
+            variant.sources.kotlin.addGeneratedSourceDirectory(generator,
+                { task -> task.generated } as Function1)
+        } as Action)
+    }
+}

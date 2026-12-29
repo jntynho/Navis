@@ -1,0 +1,17 @@
+LiquidDroid for Windows 11, x64
+
+Extract this folder and open liquiddroid-glass.exe as a regular user.
+This unsigned development build needs Windows 11 build 22621 or newer.
+
+Select a window and choose Acrylic, Mica or Mica Alt. Apply changes only that
+window's DWM backdrop. Try “This window” first. An app's opaque title bar or
+client area can hide the effect. Restore before trying another window.
+
+Restore or close the dialog to try to return to the original backdrop.
+A different current material is left alone. If restoration fails, reopen
+the affected window. The recovery helper exits with the session.
+If Windows rejects a change, do not elevate the program.
+
+Windows controls its own Start menu, taskbar and system materials. The
+personalization buttons open Windows Settings. Settings you change there
+remain until you change them back. Nothing starts at login.

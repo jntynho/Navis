@@ -1,0 +1,32 @@
+[package]
+name = "liquiddroid-glass"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Opt-in Windows 11 window backdrops with native controls"
+
+[features]
+blood = []
+
+[dependencies]
+rune-motion = { git = "https://github.com/anomalyco/rune", rev = "0d3b016b85bc78ebecd6634d0bed019a9b364b83", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+    "UI_ViewManagement", "Win32_Foundation", "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi", "Win32_System_WinRT", "Win32_System_LibraryLoader",
+    "Win32_System_Power", "Win32_UI_Accessibility", "Win32_UI_Controls",
+    "Win32_Security", "Win32_System_Threading",
+    "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging"
+] }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = true

@@ -1,0 +1,358 @@
+package dev.liquiddroid.launcher
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.media.MediaMetadata
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.accessibility.AccessibilityNodeInfo
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Assert.*
+import org.junit.FixMethodOrder
+import org.junit.runners.MethodSorters
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/** Instrumentation APK only. No audio, notification access, global media keys or production fixtures. */
+@RunWith(AndroidJUnit4::class)
+@FixMethodOrder(MethodSorters.NAME_ASCENDING)
+class SessionTest {
+    private val device = InstrumentationRegistry.getInstrumentation()
+    private fun node(name: String): AccessibilityNodeInfo? {
+        fun search(n: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+            val description = n.contentDescription?.toString()
+            if (description == name || n.text?.toString() == name ||
+                (name == "Search App Library" && description?.startsWith("Search App Library,") == true)
+            ) return n
+            for (i in 0 until n.childCount) search(n.getChild(i) ?: continue)?.let { return it }
+            return null
+        }
+        // A fast play/pause can reuse the same virtual node across two accessibility
+        // events. Query the live semantics tree instead of a cached transport label.
+        val automation = device.uiAutomation
+        if (Build.VERSION.SDK_INT >= 34) automation.clearCache()
+        return automation.rootInActiveWindow?.takeIf {
+            it.packageName == device.targetContext.packageName
+        }?.let(::search)
+    }
+
+    private fun capture(name: String) {
+        if (InstrumentationRegistry.getArguments().getString("capture") != "true") return
+        SystemClock.sleep(950)
+        if (device.uiAutomation.rootInActiveWindow?.packageName != device.targetContext.packageName) return
+        val image = device.uiAutomation.takeScreenshot() ?: return
+        java.io.File(device.targetContext.cacheDir, "$name.png").outputStream().use {
+            image.compress(Bitmap.CompressFormat.PNG, 100, it)
+        }
+        image.recycle()
+    }
+
+    private fun await(label: String, ui: Boolean = false, check: () -> Boolean) {
+        val end = SystemClock.elapsedRealtime() + if (ui) 45_000L else 15_000L
+        do {
+            if (check()) return
+            SystemClock.sleep(180)
+        } while (SystemClock.elapsedRealtime() < end)
+        val foreground = if (ui) device.uiAutomation.rootInActiveWindow?.packageName else null
+        if (ui && foreground != device.targetContext.packageName) {
+            fail("Focus blocked before $label. Foreground package = $foreground. No external UI action sent.")
+        }
+        fail("Timed out waiting for $label")
+    }
+
+    private fun visible(name: String): AccessibilityNodeInfo {
+        var result: AccessibilityNodeInfo? = null
+        await(name, ui = true) {
+            result = node(name)
+            result != null
+        }
+        return requireNotNull(result)
+    }
+
+    // Compose exposes a label as an accessibility child when the parent merges content.
+    // Resolve actions against their owner, including SeekBar and launcher custom actions.
+    private fun actionOwner(label: String, accepts: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo {
+        var owner: AccessibilityNodeInfo? = null
+        // A state write can precede recomposition. A selected radio button, for
+        // example, is not clickable again until Android sees the new selection.
+        await("action on $label", ui = true) {
+            var current = node(label)
+            while (current != null && current.packageName == device.targetContext.packageName) {
+                if (accepts(current)) {
+                    owner = current
+                    break
+                }
+                current = current.parent
+            }
+            owner != null
+        }
+        return requireNotNull(owner)
+    }
+
+    private fun checked(node: AccessibilityNodeInfo): Boolean {
+        if (Build.VERSION.SDK_INT >= 36) return node.getChecked() == AccessibilityNodeInfo.CHECKED_STATE_TRUE
+        @Suppress("DEPRECATION")
+        return node.isChecked
+    }
+
+    private fun click(name: String) {
+        val target = actionOwner(name) { it.isClickable }
+        assertTrue("Cannot click $name", target.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+    }
+
+    // Deliver the gesture to this Activity only. A system dialog cannot receive any event.
+    private fun swipe(
+        activity: HomeActivity, x: Float, y: Float, endX: Float, endY: Float,
+        duration: Long = 360, hold: Long = 0, cancel: Boolean = false
+    ) {
+        val start = SystemClock.uptimeMillis()
+        fun send(action: Int, t: Float) {
+            device.runOnMainSync {
+                check(activity.hasWindowFocus()) { "Launcher lost focus during a gesture" }
+                val motion = android.view.MotionEvent.obtain(start, SystemClock.uptimeMillis(), action,
+                    x + t * (endX - x), y + t * (endY - y), 0)
+                motion.source = android.view.InputDevice.SOURCE_TOUCHSCREEN
+                try { activity.dispatchTouchEvent(motion) } finally { motion.recycle() }
+            }
+        }
+        send(android.view.MotionEvent.ACTION_DOWN, 0f)
+        if (hold > 0) SystemClock.sleep(hold)
+        repeat(15) {
+            SystemClock.sleep(duration / 15)
+            send(android.view.MotionEvent.ACTION_MOVE, (it + 1) / 15f)
+        }
+        SystemClock.sleep(80)
+        send(if (cancel) android.view.MotionEvent.ACTION_CANCEL else android.view.MotionEvent.ACTION_UP, 1f)
+        SystemClock.sleep(650)
+    }
+
+    private fun bounds(label: String) = android.graphics.Rect().also { visible(label).getBoundsInScreen(it) }
+
+    @Test fun gestures() {
+        ActivityScenario.launch(HomeActivity::class.java).use { scenario ->
+            lateinit var host: HomeActivity
+            scenario.onActivity { host = it }
+            visible("Search App Library")
+            val dm = host.resources.displayMetrics
+            val x = dm.widthPixels * .78f
+            val top = dm.heightPixels * .13f
+            capture("verified-home")
+            // Cancel well past the settle threshold. Neither the panel nor search may open.
+            swipe(host, x, top, x, top + 220 * dm.density, cancel = true)
+            visible("Search App Library")
+            assertNull(node("Close Control Center"))
+            swipe(host, x * .6f, top, x * .6f, top + 130 * dm.density, cancel = true)
+            visible("Search App Library")
+            swipe(host, x, top, x, top + 48 * dm.density)
+            visible("Search App Library")
+            assertNull(node("Close Control Center"))
+            swipe(host, x, top, x, top + 240 * dm.density)
+            visible("Close Control Center")
+            val level = bounds("Home brightness")
+            assertFalse(host.overridesBrightness)
+            swipe(host, level.exactCenterX(), level.exactCenterY(), level.exactCenterX(),
+                level.exactCenterY() - 58 * dm.density)
+            assertFalse("Vertical scroll changed the slider", host.overridesBrightness)
+            val bar = bounds("Home brightness")
+            swipe(host, bar.exactCenterX(), bar.exactCenterY(),
+                bar.left + bar.width() * .76f, bar.exactCenterY())
+            assertTrue(host.overridesBrightness)
+            assertEquals(.76f, host.brightness, .06f)
+            capture("verified-controls")
+            click("Reset")
+            await("brightness override reset") { !host.overridesBrightness }
+            click("Edit")
+            visible("Edit controls")
+            SystemClock.sleep(450)
+            capture("edit-initial")
+            val tools = host.store.style.tools
+            require(tools.size >= 2)
+            try {
+                val first = bounds(tools[0].title)
+                val second = bounds(tools[1].title)
+                assertTrue("Unexpected edit targets $first $second", !first.isEmpty && !second.isEmpty)
+                swipe(host, first.exactCenterX(), first.exactCenterY(), second.exactCenterX(),
+                    second.exactCenterY(), hold = 890)
+                capture("drag-result")
+                await("reordered controls from $first to $second") { host.store.style.tools == tools.reorder(0, 1) }
+                capture("verified-edit")
+                click(tools[1].title)
+                click(tools[0].title)
+                await("tap to move controls back") { host.store.style.tools == tools }
+            } finally {
+                scenario.onActivity { it.store.customize(it.store.style.copy(tools = tools)) }
+            }
+            click("Done")
+            val before = bounds("Dismiss controls")
+            swipe(host, before.exactCenterX(), before.exactCenterY(), before.exactCenterX(),
+                before.exactCenterY() - 220 * dm.density, cancel = true)
+            visible("Close Control Center")
+            val handle = bounds("Dismiss controls")
+            swipe(host, handle.exactCenterX(), handle.exactCenterY(), handle.exactCenterX(),
+                handle.exactCenterY() - 220 * dm.density)
+            visible("Search App Library")
+        }
+    }
+
+    @Test fun styleChoices() {
+        ActivityScenario.launch(HomeActivity::class.java).use { scenario ->
+            lateinit var host: HomeActivity
+            scenario.onActivity { host = it }
+            visible("Search App Library")
+            val original = host.store.style.styling
+            val layout = host.store.layout
+            val apps = requireNotNull(host.apps)
+            val first = apps.first()
+            val other = apps.first { it.packageName != first.packageName }
+            assertTrue(apps.all { it.info.user == android.os.Process.myUserHandle() })
+            assertTrue(apps.any {
+                it.info.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM != 0
+            })
+            val native = requireNotNull(kotlinx.coroutines.runBlocking { host.icons.load(other, true) })
+            val expected = Bitmap.createBitmap(native.full.width, native.full.height, Bitmap.Config.ARGB_8888)
+            other.info.getBadgedIcon(0).apply {
+                setBounds(0, 0, expected.width, expected.height)
+                draw(Canvas(expected))
+            }
+            assertTrue("Native icon mask and pixels", expected.sameAs(native.full.asAndroidBitmap()))
+            assertTrue(host.assets.open("lagoon.jpg").use { android.graphics.BitmapFactory.decodeStream(it) } != null)
+            try {
+                scenario.onActivity { it.store.styleApps(Styling()) }
+                val search = actionOwner("Search App Library") { node ->
+                    node.actionList.any { it.label?.toString() == "Home settings" }
+                }
+                val action = search.actionList.first { it.label?.toString() == "Home settings" }
+                assertTrue(search.performAction(action.id))
+                click("Selected apps only")
+                click("Choose apps")
+                val item = actionOwner(first.packageName) { it.isCheckable }
+                assertFalse(checked(item))
+                assertTrue(item.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                await("saved selection") { host.store.style.styling.selected == setOf(first.installation) }
+                val restored = Store(host).style.styling
+                assertEquals(StyleScope.Selected, restored.scope)
+                assertEquals(IconTreatment.Clear, restored.icon(first.installation, Finish.Clear))
+                assertEquals(IconTreatment.Android, restored.icon(other.installation, Finish.Clear))
+                actionOwner(first.packageName) { it.isCheckable && checked(it) }
+                capture("selected-apps")
+                click("Done")
+                click("Full launcher")
+                await("restore full scope") { host.store.style.styling.full }
+                click("Selected apps only")
+                await("remember chosen app") { host.store.style.styling == restored }
+                click("Reset app choices")
+                click("Reset choices")
+                await("reset selection") { host.store.style.styling == Styling() }
+                assertEquals(layout, host.store.layout)
+                click("Done")
+                visible("Search App Library")
+            } finally {
+                scenario.onActivity { it.store.styleApps(original) }
+            }
+        }
+    }
+
+    @Test fun controllerCallbacks() = exercise(ui = false)
+    @Test fun silentSession() = exercise(ui = true)
+
+    private fun exercise(ui: Boolean) {
+        val session = MediaSession(device.targetContext, "Liquid Home transport test")
+        val artwork = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(artwork)
+        canvas.drawColor(Color.rgb(29, 28, 43))
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        repeat(16) { i ->
+            paint.color = Color.rgb(231 + i, 88 + 8 * i, 69 + 3 * i)
+            canvas.drawCircle(32f + 13f * i, 75f + 6f * i, 51f - 1.5f * i, paint)
+        }
+        val actions = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
+            PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_SEEK_TO
+        fun update(state: Int, position: Long) {
+            session.setPlaybackState(PlaybackState.Builder().setState(state, position,
+                if (state == PlaybackState.STATE_PLAYING) 1f else 0f).setActions(actions).build())
+        }
+        session.setCallback(object : MediaSession.Callback() {
+            override fun onPlay() = update(PlaybackState.STATE_PLAYING, 18000)
+            override fun onPause() = update(PlaybackState.STATE_PAUSED, 20000)
+            override fun onSeekTo(pos: Long) = update(PlaybackState.STATE_PAUSED, pos)
+            override fun onSkipToNext() {
+                session.setMetadata(MediaMetadata.Builder().putString(MediaMetadata.METADATA_KEY_TITLE, "Live input").build())
+                update(PlaybackState.STATE_BUFFERING, -1)
+            }
+        }, Handler(Looper.getMainLooper()))
+        session.setMetadata(MediaMetadata.Builder().putString(MediaMetadata.METADATA_KEY_TITLE, "Glass Current")
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, "Session test")
+            .putLong(MediaMetadata.METADATA_KEY_DURATION, 180000L)
+            .putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, artwork).build())
+        update(PlaybackState.STATE_PAUSED, 18000)
+        try {
+            val activity = if (ui) ActivityScenario.launch(HomeActivity::class.java) else null
+            activity.use { scenario ->
+                if (ui) {
+                    val search = actionOwner("Search App Library") { node ->
+                        node.actionList.any { it.label?.toString() == "Control Center" }
+                    }
+                    val action = search.actionList.first { it.label?.toString() == "Control Center" }
+                    assertTrue("Open Control Center", search.performAction(action.id))
+                    visible("Not Playing")
+                }
+                lateinit var media: Sessions
+                if (scenario != null) scenario.onActivity { media = it.sessions }
+                else media = Sessions(device.targetContext)
+                device.runOnMainSync { media.connect(listOf(session.controller)) }
+                try {
+                    if (ui) {
+                        visible("Glass Current")
+                        assertFalse(visible("Previous track").isEnabled)
+                        click("Play")
+                    } else device.runOnMainSync { media.toggle(requireNotNull(media.track)) }
+                    await("play callback") { media.track?.transport?.playing == true }
+                    if (ui) {
+                        capture("now-playing")
+                        click("Pause")
+                    } else device.runOnMainSync { media.toggle(requireNotNull(media.track)) }
+                    await("pause callback") { media.track?.transport?.status == PlaybackState.STATE_PAUSED }
+                    if (ui) {
+                        visible("Play")
+                        val progressId = AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.id
+                        val scrub = actionOwner("Playback position") { node ->
+                            node.actionList.any { it.id == progressId }
+                        }
+                        val args = android.os.Bundle().apply {
+                            putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, 0.5f)
+                        }
+                        assertTrue("Seek failed for ${scrub.className}, actions = ${scrub.actionList.map { it.id }}",
+                            scrub.performAction(progressId, args))
+                    } else device.runOnMainSync { media.seek(requireNotNull(media.track), 90000L) }
+                    await("seek callback") { media.track?.transport?.position == 90000L }
+                    if (ui) {
+                        click("Expand player")
+                        visible("Collapse player")
+                        capture("expanded")
+                        click("Next track")
+                    } else device.runOnMainSync { media.skip(requireNotNull(media.track), true) }
+                    await("new live item without artwork") {
+                        media.track?.transport?.loading == true && media.track?.cover == null
+                    }
+                    assertFalse(requireNotNull(media.track).transport.canSeek)
+                    session.release()
+                    await("session release") { media.track == null }
+                    if (ui) visible("Not Playing")
+                } finally {
+                    device.runOnMainSync { media.stop() }
+                }
+            }
+        } finally {
+            session.release()
+        }
+    }
+}

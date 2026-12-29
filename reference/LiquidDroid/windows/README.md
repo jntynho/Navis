@@ -1,0 +1,52 @@
+# LiquidDroid for Windows
+
+Keep the Windows desktop, Start, taskbar, File Explorer and Settings. This utility requests a native DWM material on one window you select. It does not run a second shell, reserve work area, intercept shortcuts, replace windows, install a service or start at login.
+
+## What can change
+
+| Surface | Support |
+| --- | --- |
+| Existing Windows 11 top-level application window with a standard frame | On build 22621 or newer you can request Acrylic, Mica or Mica Alt. The application and Windows decide which areas show the material. Selection is explicit and limited to one window. |
+| File Explorer | Select a specific open folder window. DWM can supply its frame backdrop if Windows permits it. File lists, tabs and toolbars remain Explorer's own controls. |
+| Start, taskbar, notification area and Windows Settings | Windows supplies their materials. Open the real Windows personalization pages from this utility to manage transparency, Start and the taskbar. There is no per-control retrofit. |
+| LiquidDroid's own window | Native Win32 dialog and controls. The material preview belongs to this utility only. It cannot sample or change a different application's pixels. |
+
+A successful readback confirms the requested [DWM backdrop type](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwm_systembackdrop_type). A custom title bar or an opaque client can hide it completely. Windows can refuse an external handle or suppress effects for accessibility or power reasons. No capture, injection, Explorer modification, elevation or undocumented composition API is used.
+
+## Use it
+
+1. Extract the x64 package and run `liquiddroid-glass.exe` as a regular user on Windows 11 build 22621 or newer. No installation or elevation is required. The CI package is unsigned.
+2. Start with **This window** or choose an open, captioned application window. **Refresh** reloads the list. Titles stay in memory and are never sent to a service.
+3. Choose **Acrylic**, **Mica** or **Mica Alt** and press **Apply**. Only Apply requests a change. Windows may reject an unsupported or protected window. Do not elevate to work around a refusal.
+4. **Restore**, **Close**, Escape and the normal close button attempt to restore the previous value. Restore before selecting a different window. LiquidDroid leaves the current material intact if it differs from the one it applied. It cannot detect a change away from and back to that value.
+
+The personalization buttons open [Windows Settings](https://learn.microsoft.com/en-us/windows/apps/develop/launch/launch-settings). Windows owns any changes you make there. Turn off **Personalization → Colors → Transparency effects** to reverse an opt-in made on that page. LiquidDroid never writes global personalization settings.
+
+## Boundaries and recovery
+
+**Upgrading from the desktop preview** — Restore any temporary wallpaper with the previous utility before closing it. This version never reads its wallpaper receipt. If the earlier utility is gone, the first line of `%LOCALAPPDATA%\LiquidDroidDesktop\previous-picture.txt` may identify your original picture. Select that picture in **Windows Settings → Personalization → Background**.
+
+The utility reads [DWMWA_SYSTEMBACKDROP_TYPE](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute) before requesting a material and checks the value afterward. It skips layered windows, tool windows, windows without a caption, shell surfaces and cloaked windows. It does not extend frames or paint into another app. The documented DWM materials are Windows implementations. They cannot refract arbitrary application pixels like a shader inside an app.
+
+A temporary [window property](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setpropw) identifies the specific window lifetime. Restoration checks the process, thread, HWND, property and current material. A helper process sleeps on an anonymous pipe and can restore the previous value if the main process disappears. It never monitors other windows or writes a startup entry. Recovery is best effort. If both processes are killed or the app blocks restoration, close and reopen the affected window. No persisted configuration is needed.
+
+The dialog uses native window controls, system fonts, keyboard navigation and per-monitor DPI. Its **Apply** button uses a small LiquidDroid treatment drawn from Windows system colors. Rune moves its highlight only while changing the material selection. Reduced motion skips animation. High contrast, disabled transparency and battery saver suppress the custom effect and block new requests. Changes in these preferences trigger an attempt to restore an active session.
+
+## Build and verify
+
+Use a Visual Studio developer PowerShell with the Windows SDK and x64 MSVC tools. The default build needs only Rust and the Windows toolchain.
+
+```powershell
+cd windows
+cargo test --locked
+cargo build --locked --release
+.\target\release\liquiddroid-glass.exe
+```
+
+The optional Blood 0.0.25 package computes ten light samples for the button. Set `BLOOD` to the compiler path, use `cargo build --locked --release --features blood` and keep `liquid_motion.dll` beside the executable. Pass `--blood` to opt in. Without that flag the executable uses Rust and does not load the DLL. The optional compiler and runtime notices are in `blood/notices`. The Windows workflow verifies the archive checksum and includes dependency licenses in the CI package.
+
+On an isolated Windows test host, `cargo run --locked --release -- --smoke-windows evidence.txt` opens a separate disposable instance and targets only its own test HWND. The probe verifies native control creation, cross-process DWM attribute readback for each offered material, competing requests, explicit restoration, recovery after pipe disconnect and teardown. It never enumerates personal windows or changes global settings.
+
+The separate `--bench-motion` benchmark requires a `--features blood` build and the matching DLL next to the executable. It measures the Rust and Blood numerical kernels only. Its 20 paired trials follow four warmups using 4,096 positions per sweep. These timings do not measure Windows presentation latency.
+
+For interactive verification, check a standard Win32 frame and a File Explorer folder on Windows 11. Observe whether the title area actually changes, move the window across displays, switch contrast themes, close the selected app before restoring and verify that the next window remains untouched. A readback alone cannot verify the visible result or guarantee support in a specific application.
