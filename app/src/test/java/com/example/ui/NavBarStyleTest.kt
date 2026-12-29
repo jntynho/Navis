@@ -105,4 +105,47 @@ class NavBarStyleTest {
             helper.close()
         }
     }
+
+    @Test
+    fun navBarStyle_liquidDroid_resolvesCleanly() {
+        assertEquals(NavBarStyle.LIQUID_DROID, NavBarStyle.fromId("LIQUID_DROID"))
+        assertEquals(NavBarStyle.LIQUID_DROID, NavBarStyle.fromId("  liquid_droid  "))
+        assertEquals(NavBarStyle.RADIAL_ARC, NavBarStyle.fromId("RADIAL_ARC"))
+    }
+
+    @Test
+    fun liquidDroid_diffusionNormalization_matchesUpstreamLimits() {
+        val prefs = com.example.ui.components.glass.LiquidDroidNavPreferences
+        assertEquals(0.5f, prefs.normalizeDiffusion(Float.NaN), 0f)
+        assertEquals(0.5f, prefs.normalizeDiffusion(Float.POSITIVE_INFINITY), 0f)
+        assertEquals(0f, prefs.normalizeDiffusion(-1f), 0f)
+        assertEquals(0.73f, prefs.normalizeDiffusion(0.73f), 0f)
+        assertEquals(1f, prefs.normalizeDiffusion(1.25f), 0f)
+    }
+
+    @Test
+    fun liquidDroid_tabLens_matchesOpticalExtentAndQuickTapLift() {
+        val lens = com.example.ui.components.glass.LiquidTabLens(10f)
+        val (w, h) = lens.tabExtentDp(64f, 50f, 1f)
+        assertEquals(80f, w, 0.001f)
+        assertEquals(66f, h, 0.001f)
+
+        lens.target(10f, isHeld = true)
+        val first = lens.advance(0.0, reduced = false)
+        assertTrue(first.lift > 0f && first.lift < 0.05f)
+        assertEquals(10f, first.center, 0.001f)
+    }
+
+    @Test
+    fun liquidDroid_minimization_collapsesAt36dpAndExpandsAt20dp() {
+        val state = com.example.ui.components.glass.LiquidDroidMinimizationState()
+        state.onScrollDeltaDp(20f)
+        assertFalse(state.compact)
+        state.onScrollDeltaDp(20f) // total 40dp >= 36dp
+        assertTrue(state.compact)
+        state.onScrollDeltaDp(-10f) // only 10dp up (< 20dp)
+        assertTrue(state.compact)
+        state.onScrollDeltaDp(-12f) // total 22dp up (>= 20dp)
+        assertFalse(state.compact)
+    }
 }

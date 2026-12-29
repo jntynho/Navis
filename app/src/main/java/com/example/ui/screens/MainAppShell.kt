@@ -24,6 +24,9 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
@@ -168,6 +171,9 @@ fun MainAppShell(viewModel: MainViewModel) {
     val pendingStreamClipSelection by viewModel.pendingStreamClipSelection.collectAsStateWithLifecycle()
     val currentSettings by viewModel.settings.collectAsStateWithLifecycle()
     val isRadialNavEnabled = false
+    val activeNavBarStyle = remember(currentSettings.navBarStyle) {
+        com.example.data.local.entity.NavBarStyle.fromId(currentSettings.navBarStyle)
+    }
     LaunchedEffect(currentSettings.animationDurationMs) {
         AppMotion.updateDurationMs(currentSettings.animationDurationMs)
     }
@@ -181,7 +187,12 @@ fun MainAppShell(viewModel: MainViewModel) {
     val context = LocalContext.current
     LaunchedEffect(context) {
         com.example.network.InstagramSessionStore.load(context)
+        com.example.ui.components.glass.LiquidDroidNavPreferences.hydrate(context)
     }
+    val liquidDiffusion by com.example.ui.components.glass.LiquidDroidNavPreferences.diffusion.collectAsStateWithLifecycle()
+    val liquidRefraction by com.example.ui.components.glass.LiquidDroidNavPreferences.refractionEnabled.collectAsStateWithLifecycle()
+    val liquidKeepExpanded by com.example.ui.components.glass.LiquidDroidNavPreferences.keepTabsExpanded.collectAsStateWithLifecycle()
+    val liquidMinimizationState = remember { com.example.ui.components.glass.LiquidDroidMinimizationState() }
     val activity = context as? ComponentActivity
     val shellFocusManager = LocalFocusManager.current
     val shellKeyboardController = LocalSoftwareKeyboardController.current
@@ -566,11 +577,36 @@ fun MainAppShell(viewModel: MainViewModel) {
                             else -> 0f
                         }
 
+                        val currentLiquidKeepExpanded by rememberUpdatedState(liquidKeepExpanded)
+                        val currentIsLiquidDroid by rememberUpdatedState(
+                            activeNavBarStyle == com.example.data.local.entity.NavBarStyle.LIQUID_DROID
+                        )
+                        val liquidScrollConnection = remember(density, liquidMinimizationState) {
+                            object : NestedScrollConnection {
+                                override fun onPreScroll(
+                                    available: androidx.compose.ui.geometry.Offset,
+                                    source: NestedScrollSource
+                                ): androidx.compose.ui.geometry.Offset {
+                                    if (currentIsLiquidDroid && source == NestedScrollSource.UserInput) {
+                                        val deltaDownDp = (-available.y) / density.density
+                                        if (kotlin.math.abs(deltaDownDp) > 0.25f) {
+                                            liquidMinimizationState.onScrollDeltaDp(
+                                                deltaDownDp = deltaDownDp,
+                                                keepExpanded = currentLiquidKeepExpanded
+                                            )
+                                        }
+                                    }
+                                    return androidx.compose.ui.geometry.Offset.Zero
+                                }
+                            }
+                        }
+
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .appScreenBackground(palette.bg)
                                 .clipToBounds()
+                                .nestedScroll(liquidScrollConnection)
                                 .then(
                                     if (keepHazeCapture) {
                                         Modifier.haze(state = hazeState)
@@ -1095,11 +1131,26 @@ fun MainAppShell(viewModel: MainViewModel) {
                                     handleTabReselectedById(item.id)
                                 }
 
-                                com.example.ui.components.glass.MochyNavigationBar(
-                                    selectedId = selectedTabId,
-                                    onItemSelected = handleTabSelected,
-                                    onItemReselected = handleTabReselected
-                                )
+                                LaunchedEffect(selectedTabId) {
+                                    liquidMinimizationState.resetScrollAnchor()
+                                }
+                                if (activeNavBarStyle == com.example.data.local.entity.NavBarStyle.LIQUID_DROID) {
+                                    com.example.ui.components.glass.LiquidDroidNavigationBar(
+                                        selectedId = selectedTabId,
+                                        onItemSelected = handleTabSelected,
+                                        onItemReselected = handleTabReselected,
+                                        minimizationState = liquidMinimizationState,
+                                        diffusion = liquidDiffusion,
+                                        refractionEnabled = liquidRefraction,
+                                        keepTabsExpanded = liquidKeepExpanded,
+                                    )
+                                } else {
+                                    com.example.ui.components.glass.MochyNavigationBar(
+                                        selectedId = selectedTabId,
+                                        onItemSelected = handleTabSelected,
+                                        onItemReselected = handleTabReselected
+                                    )
+                                }
                             }
                         }
 

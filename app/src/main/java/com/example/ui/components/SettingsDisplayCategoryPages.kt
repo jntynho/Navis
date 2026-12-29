@@ -66,6 +66,8 @@ fun SettingsDisplayThemeColorsPage(
     onShowHeaderIconCirclesChange: (Boolean) -> Unit = {},
     animationDurationMs: Int = AppMotion.DefaultNormalDurationMs,
     onAnimationDurationMsChange: (Int) -> Unit = {},
+    navBarStyle: String = com.example.data.local.entity.NavBarStyle.MOCHY_FROSTED.id,
+    onNavBarStyleChange: (String) -> Unit = {},
     heroModeEnabled: Boolean = false,
     heroCatalogCount: Int = 0,
     onOpenHeroMode: (() -> Unit)? = null,
@@ -178,6 +180,15 @@ fun SettingsDisplayThemeColorsPage(
                 )
             }
         }
+
+        Spacer(modifier = Modifier.height(SettingsTokens.GroupSpacing))
+
+        SettingsNavigationBarSection(
+            navBarStyle = navBarStyle,
+            onNavBarStyleChange = onNavBarStyleChange,
+            settingsColors = settingsColors,
+            onPreferenceChanged = onPreferenceChanged,
+        )
 
         if (onOpenHeroMode != null || onOpenSceneDetails != null) {
             Spacer(modifier = Modifier.height(SettingsTokens.GroupSpacing))
